@@ -5,15 +5,14 @@
 The current implementation is a BLE keyboard bridge built around a Xiao nrf52840 running CircuitPython 10.2.
 
 - The browser app connects to the Xiao over Web Serial.
-- The browser can either capture live keyboard events or send ASCII text from a textarea.
-- The firmware converts those serial commands into BLE keyboard reports for a paired target device.
-
-Mouse forwarding is not implemented in the current firmware revision.
+- The browser can capture live keyboard events, capture relative mouse input via Pointer Lock, or send ASCII text from a textarea.
+- The firmware converts those serial commands into BLE keyboard and relative mouse reports for a paired target device.
 
 ```text
 Host computer
   ├── Browser (index.html)
   │     ├── Global keyboard capture
+  │     ├── Pointer-lock mouse capture
   │     ├── ASCII text sender
   │     └── Web Serial → USB CDC data port
   └── USB cable
@@ -21,7 +20,7 @@ Host computer
 Xiao nrf52840 (CircuitPython)
   ├── usb_cdc.data  ← receives commands
   ├── BLERadio + HIDService → BLE advertising / pairing
-  └── BLE HID keyboard reports
+  └── BLE HID keyboard + mouse reports
          ↕ Bluetooth
 Target device (Android / iPad / PC / etc.)
 ```
@@ -44,6 +43,7 @@ The firmware uses:
 
 - `HIDService()` with Adafruit's built-in HID descriptor
 - `Keyboard(hid.devices)` from `adafruit_hid.keyboard`
+- `Mouse(hid.devices)` from `adafruit_hid.mouse` (relative mouse, part of the built-in descriptor)
 - a compact binary serial protocol over `usb_cdc.data`
 - a small BLE connection state machine with an extra `WAIT` phase before entering `CONN`
 
@@ -52,6 +52,7 @@ Important implementation detail:
 - the firmware does not manually build an 8-byte keyboard report anymore
 - instead, it drives `Keyboard.press()`, `Keyboard.release()`, and `Keyboard.release_all()`
 - modifier bits are synchronized separately by `_apply_mod()`
+- mouse movement uses `Mouse.move()`; button state is synchronized from a full bitmask with `Mouse.press()` / `Mouse.release()`
 
 ## Serial Protocol
 
@@ -69,14 +70,30 @@ Each packet starts with a 1-byte command code.
 | Code | Name | Total bytes | Payload |
 |------|------|-------------|---------|
 | `0x01` | `ADVERTISE` | 1 | none |
+| `0x02` | `MOUSE_MOVE` | 4 | `dx(int8) dy(int8) wheel(int8)` |
 | `0x03` | `KEY_DOWN` | 3 | `modifier(1) keycode(1)` |
 | `0x04` | `KEY_UP` | 3 | `modifier(1) keycode(1)` |
-| `0x05` | `KEY_RELEASE_ALL` | 1 | none |
+| `0x05` | `KEY_RELEASE_ALL` | 1 | none (keyboard only) |
+| `0x06` | `MOUSE_BUTTONS` | 2 | `buttons(1)` full bitmask |
 
 Current firmware command table:
 
 ```python
-CMD_SIZES = {0x01: 0, 0x03: 2, 0x04: 2, 0x05: 0}
+CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1}
+```
+
+### Mouse Payloads
+
+`MOUSE_MOVE` values are two's-complement signed bytes in `-127..127`. Positive `dx` is right, positive `dy` is down, positive `wheel` scrolls up. Larger host movements are split into several packets.
+
+`MOUSE_BUTTONS` carries the complete current button state; the firmware diffs it against the previous state:
+
+```text
+bit0 = Left
+bit1 = Right
+bit2 = Middle
+bit3 = Back
+bit4 = Forward
 ```
 
 ### Modifier Byte Layout
@@ -115,6 +132,10 @@ The firmware also prints debug output to the console / REPL serial port, includi
 - `entered CONN state`
 - `KBD ERR ...`
 - `MOD ERR ...`
+- `MOUSE_BUTTONS state=... btn=..`
+- `MOUSE ERR ...`
+
+Mouse moves are not logged, to keep the console quiet.
 
 ## BLE State Machine
 
@@ -129,20 +150,20 @@ Behavior by state:
 - `IDLE`: not advertising, not forwarding input
 - `ADV`: advertising and waiting for pairing / connection
 - `WAIT`: BLE connected, but firmware delays 2 seconds before sending HID input
-- `CONN`: keyboard commands are forwarded
+- `CONN`: keyboard and mouse commands are forwarded
 
 On disconnect:
 
 - the state returns to `IDLE`
-- `_current_mod` is reset to `0`
-- `keyboard.release_all()` is called
+- `_current_mod` and `_current_buttons` are reset to `0`
+- `keyboard.release_all()` and `mouse.release_all()` are called
 - `DISC` is sent to the host
 
 ## Host Application (`index.html`)
 
 ### UI
 
-The current UI has three functional areas:
+The current UI has four functional areas:
 
 1. Connection
    - `Connect Serial`
@@ -150,13 +171,17 @@ The current UI has three functional areas:
    - connection status badge
 2. Keyboard
    - `Start Capture` / `Stop Capture`
-3. Send Text
+3. Mouse
+   - `Start Mouse Capture` (Esc to stop)
+   - speed slider (0.25× – 4×)
+4. Send Text
    - textarea for ASCII text
    - `Send` button
 
 The main panel shows animated indicators for:
 
 - live keyboard capture
+- mouse capture
 - text send in progress
 
 ### Keyboard Capture Flow
@@ -180,6 +205,19 @@ Stopping capture calls:
 ```javascript
 sendReleaseAll();
 ```
+
+### Mouse Capture Flow
+
+Mouse capture uses the Pointer Lock API on the `#main` panel.
+
+1. `Start Mouse Capture` calls `requestPointerLock({ unadjustedMovement: true })`, falling back to plain `requestPointerLock()` if raw input is unsupported.
+2. While locked, `mousemove` adds `movementX/Y × speed` to fractional accumulators.
+3. A 15 ms timer flushes the whole-unit part of the accumulators as one or more `MOUSE_MOVE` packets (about 66 Hz, to avoid flooding the BLE link).
+4. `wheel` events add `deltaY` (lines / pages converted to pixels) to a wheel accumulator; every 50 px becomes one HID wheel step, sign inverted.
+5. `mousedown` / `mouseup` map `MouseEvent.button` to HID bits, flush pending movement first, then send the new `MOUSE_BUTTONS` mask. Unchanged masks are not resent, so the mouseup of the click that started capture is ignored.
+6. `contextmenu` and `auxclick` are suppressed while locked.
+
+Leaving pointer lock (Esc, BLE disconnect or serial disconnect) flushes remaining movement and sends `MOUSE_BUTTONS 0` if any button was held.
 
 ### Send Text Flow
 
@@ -216,7 +254,8 @@ These mappings assume a US QWERTY layout on the target device.
 
 ## Known Limitations
 
-- Mouse forwarding is not implemented in the current firmware.
+- Mouse is relative only; there is no absolute positioning and no horizontal scroll.
+- Esc is reserved by the browser to exit pointer lock; with keyboard capture on it may also reach the target.
 - Some browser or OS shortcuts may never reach the page.
 - `ASCII_MAP` is ASCII-only and skips unsupported characters.
 - Remote device name lookup uses a private `adafruit_ble` connection field and may return `Unknown`.

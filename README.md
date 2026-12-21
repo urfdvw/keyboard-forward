@@ -1,15 +1,16 @@
 # keyboard-forward
 
-Forward your computer's keyboard to a Bluetooth device using a BLE microcontroller as a HID bridge.
+Forward your computer's keyboard and mouse to a Bluetooth device using a BLE microcontroller as a HID bridge.
 
 ## How It Works
 
 1. The BLE microcontroller connects to your computer over USB and exposes a Web Serial data port.
 2. `index.html` connects to that serial port and either:
-  - captures your keyboard globally while capture mode is enabled, or
+  - captures your keyboard globally while capture mode is enabled,
+  - captures your mouse (relative movement, clicks, wheel) using pointer lock, or
   - sends text from the textarea as a stream of HID key presses.
-3. The CircuitPython firmware receives binary key commands over `usb_cdc.data`.
-4. The Microcontroller replays those commands as a BLE keyboard to the paired target device.
+3. The CircuitPython firmware receives binary key and mouse commands over `usb_cdc.data`.
+4. The microcontroller replays those commands as a BLE keyboard and mouse to the paired target device.
 
 ## Requirements
 
@@ -78,6 +79,16 @@ While capture is on:
 
 Stopping capture sends `KEY_RELEASE_ALL` so held keys are released on the target device.
 
+### Mouse Capture
+
+1. Click `Start Mouse Capture`. The browser hides and locks your pointer.
+2. Move, click and scroll normally; relative movement, left / right / middle / back / forward buttons and the vertical wheel are forwarded.
+3. Press `Esc` to release the pointer and stop mouse capture.
+
+- Adjust the `Speed` slider to scale movement (0.25× – 4×).
+- Keyboard capture and mouse capture can run at the same time.
+- Any held mouse button is released when capture stops.
+
 ### Send Text
 
 Paste or type ASCII text into the textarea and click `Send`.
@@ -89,7 +100,8 @@ Paste or type ASCII text into the textarea and click `Send`.
 
 ## Notes
 
-- The current firmware is keyboard-only. Mouse move, click, and scroll are not forwarded in this revision.
+- The mouse is relative only; horizontal scrolling is not forwarded.
+- `Esc` is reserved by the browser to exit pointer lock. If keyboard capture is also on, the target may receive `Esc` too.
 - The key mapping assumes a US QWERTY keyboard layout on the target device.
 - Some browser or OS shortcuts may still be intercepted before the page sees them.
 - The firmware prints debug logs such as `KEY_DOWN`, `KEY_UP`, and `entered CONN state` to the console serial port.
@@ -103,7 +115,9 @@ Paste or type ASCII text into the textarea and click `Send`.
 | Only one serial port appears | Make sure `boot.py` is present in the `CIRCUITPY` root |
 | Pairing seems stale | Forget `ForwardHID` on the target device and pair again |
 | Typed characters are wrong | Set the target device keyboard layout to US English |
-| Want mouse forwarding | It is not part of the current firmware path and would need to be reintroduced in both `index.html` and `firmware/code.py` |
+| Mouse does not move on target | Make sure the new `code.py` is on the device, re-pair if the target cached an old descriptor, then restart mouse capture |
+| Mouse is too fast / slow | Change the `Speed` slider, or the pointer speed setting on the target |
+| `Start Mouse Capture` does nothing right after `Esc` | Chrome blocks re-locking for about a second; wait and click again |
 
 ## Project Structure
 

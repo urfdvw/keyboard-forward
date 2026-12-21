@@ -4,19 +4,22 @@ from adafruit_ble import BLERadio
 from adafruit_ble.advertising.standard import ProvideServicesAdvertisement
 from adafruit_ble.services.standard.hid import HIDService
 from adafruit_hid.keyboard import Keyboard
+from adafruit_hid.mouse import Mouse
 
-CMD_SIZES = {0x01: 0, 0x03: 2, 0x04: 2, 0x05: 0}
+CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1}
 
 ble = BLERadio()
 ble.name = "ForwardHID"
 hid = HIDService()
 advertisement = ProvideServicesAdvertisement(hid)
 keyboard = Keyboard(hid.devices)  # finds the correct HID device automatically
+mouse = Mouse(hid.devices)  # relative mouse from the same built-in descriptor
 
 serial = usb_cdc.data
 state = "IDLE"
 _conn_time = 0
 _current_mod = 0  # tracks modifier byte in sync with keyboard.report[0]
+_current_buttons = 0  # tracks mouse button bitmask
 
 _buf = bytearray(32)
 _buf_len = 0
@@ -120,16 +123,50 @@ def cmd_release_all(_payload):
         _current_mod = 0
 
 
+def _s8(b):
+    return b - 256 if b > 127 else b
+
+
+def cmd_mouse_move(payload):
+    # payload: dx, dy, wheel as signed int8
+    if state == "CONN":
+        try:
+            mouse.move(_s8(payload[0]), _s8(payload[1]), _s8(payload[2]))
+        except Exception as e:
+            print("MOUSE ERR", e)
+
+
+def cmd_mouse_buttons(payload):
+    # payload: full button bitmask (bit0=left, bit1=right, bit2=middle, bit3=back, bit4=forward)
+    global _current_buttons
+    new = payload[0] & 0x1F
+    print("MOUSE_BUTTONS state=%s btn=%02x" % (state, new))
+    if state != "CONN":
+        return
+    try:
+        released = _current_buttons & ~new
+        pressed = new & ~_current_buttons
+        if released:
+            mouse.release(released)
+        if pressed:
+            mouse.press(pressed)
+    except Exception as e:
+        print("MOUSE ERR", e)
+    _current_buttons = new
+
+
 DISPATCH = {
     0x01: lambda p: cmd_advertise(),
+    0x02: cmd_mouse_move,
     0x03: cmd_key_down,
     0x04: cmd_key_up,
     0x05: cmd_release_all,
+    0x06: cmd_mouse_buttons,
 }
 
 
 def poll_ble():
-    global state, _conn_time, _current_mod
+    global state, _conn_time, _current_mod, _current_buttons
     if state == "ADV" and ble.connected:
         _conn_time = time.monotonic()
         state = "WAIT"
@@ -144,7 +181,12 @@ def poll_ble():
     elif state in ("CONN", "WAIT") and not ble.connected:
         state = "IDLE"
         _current_mod = 0
-        keyboard.release_all()
+        _current_buttons = 0
+        try:
+            keyboard.release_all()
+            mouse.release_all()
+        except Exception:
+            pass
         send_status("DISC")
 
 

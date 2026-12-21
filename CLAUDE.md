@@ -2,20 +2,19 @@
 
 ## What This Project Does
 
-Current repo state: BLE keyboard forwarder.
+Current repo state: BLE keyboard + relative mouse forwarder.
 
-- The Xiao nrf52840 receives keyboard commands over USB serial.
-- It replays them as a BLE keyboard to the paired target device.
-- The host UI is a single `index.html` file using Web Serial.
-- The current firmware does not implement mouse forwarding.
+- The Xiao nrf52840 receives keyboard and mouse commands over USB serial.
+- It replays them as a BLE keyboard and relative mouse to the paired target device.
+- The host UI is a single `index.html` file using Web Serial; mouse input uses the Pointer Lock API.
 
 ## File Map
 
 | File | Role |
 |------|------|
 | `firmware/boot.py` | enables `usb_cdc` console and data ports |
-| `firmware/code.py` | BLE keyboard bridge and serial command loop |
-| `index.html` | serial host UI for live capture and send-text |
+| `firmware/code.py` | BLE keyboard/mouse bridge and serial command loop |
+| `index.html` | serial host UI for keyboard capture, mouse capture and send-text |
 | `README.md` | user-facing setup and usage |
 | `design.md` | full design / protocol spec |
 
@@ -25,14 +24,18 @@ Current repo state: BLE keyboard forwarder.
 
 ```text
 0x01              ADVERTISE         (1 byte total)
+0x02 X Y W        MOUSE_MOVE        (4 bytes: dx, dy, wheel as signed int8)
 0x03 M K          KEY_DOWN          (3 bytes: modifier, keycode)
 0x04 M K          KEY_UP            (3 bytes: modifier, keycode)
-0x05              KEY_RELEASE_ALL   (1 byte)
+0x05              KEY_RELEASE_ALL   (1 byte, keyboard only)
+0x06 B            MOUSE_BUTTONS     (2 bytes: full button bitmask)
 ```
 
 ```python
-CMD_SIZES = {0x01: 0, 0x03: 2, 0x04: 2, 0x05: 0}
+CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1}
 ```
+
+Mouse button bits: `bit0=left bit1=right bit2=middle bit3=back bit4=forward`.
 
 ### Device → Host
 
@@ -47,7 +50,7 @@ DISC\n
 
 - `HIDService()` uses Adafruit's built-in HID descriptor.
 - `Keyboard(hid.devices)` finds the keyboard device automatically.
-- The firmware currently sends only keyboard reports.
+- `Mouse(hid.devices)` finds the relative mouse device in the same descriptor.
 - `_apply_mod()` keeps modifier key state synchronized from the host's modifier bitmask.
 
 Modifier bit layout:
@@ -66,11 +69,13 @@ Modifier bit `i` maps to HID keycode `0xE0 + i`.
 - `cmd_key_down(payload)` applies modifiers first, then presses the non-modifier key if present.
 - `cmd_key_up(payload)` releases the non-modifier key first, then applies the new modifier mask.
 - `cmd_release_all()` calls `keyboard.release_all()` and clears `_current_mod`.
-- `poll_ble()` transitions `IDLE -> ADV -> WAIT -> CONN` and resets state on disconnect.
+- `cmd_mouse_move(payload)` calls `mouse.move(dx, dy, wheel)` with signed bytes.
+- `cmd_mouse_buttons(payload)` diffs against `_current_buttons` and presses / releases changed buttons.
+- `poll_ble()` transitions `IDLE -> ADV -> WAIT -> CONN` and resets keyboard and mouse state on disconnect.
 
 ## Host UI Notes
 
-The current `index.html` supports two keyboard paths:
+The current `index.html` supports two keyboard paths and one mouse path:
 
 1. Live capture
    - global document-level `keydown` / `keyup`
@@ -80,6 +85,12 @@ The current `index.html` supports two keyboard paths:
    - textarea-driven
    - ASCII-only using a US QWERTY `ASCII_MAP`
    - sends down/up pairs with small delays for reliability
+3. Mouse capture
+   - `Start Mouse Capture` calls `requestPointerLock()` on `#main` (tries `unadjustedMovement` first)
+   - `movementX/Y` × speed slider are accumulated and flushed every 15 ms as `MOUSE_MOVE`
+   - wheel `deltaY` is converted at 50 px per step, sign inverted (HID +wheel = up)
+   - button changes flush pending movement first, then send the full `MOUSE_BUTTONS` mask
+   - Esc (browser-reserved) exits pointer lock; unlock sends `MOUSE_BUTTONS 0`
 
 ## Debug Output
 
@@ -91,12 +102,15 @@ The firmware prints debug messages to the console serial port, including:
 - `entered CONN state`
 - `KBD ERR ...`
 - `MOD ERR ...`
+- `MOUSE_BUTTONS state=... btn=..`
+- `MOUSE ERR ...`
 
 These are not sent over the data serial port used by the web app.
 
 ## Known Caveats
 
-- Mouse forwarding is currently out of scope for this branch.
+- Mouse is relative only (no absolute positioning); there is no horizontal scroll.
+- Esc always releases pointer lock; if keyboard capture is on it may also be forwarded.
 - Web Serial requires Chrome / Edge / another Chromium browser.
 - The UI and ASCII map assume US QWERTY layout.
 - Some browser / OS shortcuts may bypass the page.

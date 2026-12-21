@@ -91,7 +91,11 @@
     justify-content: center;
   }
 
-  #capture-indicator, #send-indicator {
+  #main {
+    gap: 40px;
+  }
+
+  #capture-indicator, #send-indicator, #mouse-indicator {
     display: none;
     flex-direction: column;
     align-items: center;
@@ -99,9 +103,21 @@
   }
   #capture-indicator { color: #22c55e; }
   #send-indicator    { color: #2563eb; }
-  #capture-indicator.active, #send-indicator.active { display: flex; }
-  #capture-indicator .icon, #send-indicator .icon { font-size: 48px; animation: pulse 1.5s ease-in-out infinite; }
-  #capture-indicator .label, #send-indicator .label { font-size: 13px; color: #666; }
+  #mouse-indicator   { color: #f59e0b; }
+  #capture-indicator.active, #send-indicator.active, #mouse-indicator.active { display: flex; }
+  #capture-indicator .icon, #send-indicator .icon, #mouse-indicator .icon { font-size: 48px; animation: pulse 1.5s ease-in-out infinite; }
+  #capture-indicator .label, #send-indicator .label, #mouse-indicator .label { font-size: 13px; color: #666; }
+
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #aaa;
+  }
+  .slider-row input[type=range] { flex: 1; accent-color: #f59e0b; }
+  .slider-row .value { width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
+  .hint { font-size: 11px; color: #777; line-height: 1.4; }
 
   @keyframes pulse {
     0%, 100% { opacity: 1; }
@@ -130,6 +146,17 @@
   </div>
 
   <div class="section">
+    <div class="section-title">Mouse</div>
+    <button id="btn-mouse" disabled>Start Mouse Capture</button>
+    <div class="slider-row">
+      <span>Speed</span>
+      <input id="mouse-speed" type="range" min="0.25" max="4" step="0.25" value="1">
+      <span id="mouse-speed-value" class="value">1.00×</span>
+    </div>
+    <div class="hint">Locks the pointer and forwards relative movement, clicks and wheel. Press Esc to release.</div>
+  </div>
+
+  <div class="section">
     <div class="section-title">Send Text</div>
     <textarea id="txt-send" placeholder="Type or paste ASCII text…"></textarea>
     <button id="btn-send" disabled>Send</button>
@@ -140,6 +167,10 @@
   <div id="capture-indicator">
     <div class="icon">⌨</div>
     <div class="label">Forwarding all keystrokes</div>
+  </div>
+  <div id="mouse-indicator">
+    <div class="icon">🖱</div>
+    <div class="label">Forwarding mouse — press Esc to release</div>
   </div>
   <div id="send-indicator">
     <div class="icon">📤</div>
@@ -238,6 +269,8 @@ function sendKeyDown(mod, kc) { sendBytes([0x03, mod, kc]); }
 function sendKeyUp(mod, kc)   { sendBytes([0x04, mod, kc]); }
 function sendReleaseAll()      { sendBytes([0x05]); }
 function sendAdvertise()       { sendBytes([0x01]); }
+function sendMouseMove(dx, dy, wheel) { sendBytes([0x02, dx & 0xFF, dy & 0xFF, wheel & 0xFF]); }
+function sendMouseButtons(btn)        { sendBytes([0x06, btn & 0x1F]); }
 
 // ─── Capture toggle ──────────────────────────────────────────────────────────
 
@@ -296,6 +329,125 @@ document.addEventListener('keyup', e => {
   if (kc) sendKeyUp(currentMod, kc);
 });
 
+// ─── Mouse capture (Pointer Lock) ────────────────────────────────────────────
+
+const btnMouse        = document.getElementById('btn-mouse');
+const mouseIndicator  = document.getElementById('mouse-indicator');
+const mouseSpeed      = document.getElementById('mouse-speed');
+const mouseSpeedValue = document.getElementById('mouse-speed-value');
+const lockTarget      = document.getElementById('main');
+
+const MOUSE_FLUSH_MS     = 15;   // coalesce movement into ~66 Hz BLE reports
+const WHEEL_PX_PER_STEP  = 50;   // browser wheel pixels per HID wheel step
+// browser MouseEvent.button → HID button bit
+const BUTTON_MAP = { 0: 0x01, 2: 0x02, 1: 0x04, 3: 0x08, 4: 0x10 };
+
+let mouseButtons = 0;
+let accX = 0, accY = 0, accWheel = 0;
+let flushTimer = null;
+
+function mouseLocked() { return document.pointerLockElement === lockTarget; }
+
+mouseSpeed.addEventListener('input', () => {
+  mouseSpeedValue.textContent = Number(mouseSpeed.value).toFixed(2) + '×';
+});
+
+function clampS8(v) { return Math.max(-127, Math.min(127, v)); }
+
+// Send all whole-unit movement accumulated so far; keep fractional remainder.
+function flushMouse() {
+  if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+  let dx = Math.trunc(accX);
+  let dy = Math.trunc(accY);
+  let wheel = -Math.trunc(accWheel / WHEEL_PX_PER_STEP); // DOM +deltaY = scroll down; HID +wheel = up
+  accX -= dx;
+  accY -= dy;
+  accWheel += wheel * WHEEL_PX_PER_STEP;
+  while (dx || dy || wheel) {
+    const cx = clampS8(dx), cy = clampS8(dy), cw = clampS8(wheel);
+    sendMouseMove(cx, cy, cw);
+    dx -= cx; dy -= cy; wheel -= cw;
+  }
+}
+
+function scheduleFlush() {
+  if (flushTimer === null) flushTimer = setTimeout(flushMouse, MOUSE_FLUSH_MS);
+}
+
+function resetMouseState() {
+  if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+  accX = accY = accWheel = 0;
+  if (mouseButtons) {
+    mouseButtons = 0;
+    sendMouseButtons(0);
+  }
+}
+
+async function startMouseCapture() {
+  if (!writer || mouseLocked()) return;
+  try {
+    // Raw (unaccelerated) movement where supported; the target applies its own acceleration.
+    await lockTarget.requestPointerLock({ unadjustedMovement: true });
+  } catch (e) {
+    try { await lockTarget.requestPointerLock(); }
+    catch (e2) { console.error('Pointer lock failed', e2); }
+  }
+}
+
+function stopMouseCapture() {
+  if (mouseLocked()) document.exitPointerLock(); // pointerlockchange does the cleanup
+  else resetMouseState();
+}
+
+btnMouse.addEventListener('click', startMouseCapture);
+
+document.addEventListener('pointerlockchange', () => {
+  if (mouseLocked()) {
+    mouseButtons = 0;
+    accX = accY = accWheel = 0;
+    mouseIndicator.classList.add('active');
+  } else {
+    flushMouse();
+    resetMouseState();
+    mouseIndicator.classList.remove('active');
+  }
+});
+
+document.addEventListener('pointerlockerror', () => console.error('Pointer lock error'));
+
+document.addEventListener('mousemove', e => {
+  if (!mouseLocked()) return;
+  const k = Number(mouseSpeed.value);
+  accX += e.movementX * k;
+  accY += e.movementY * k;
+  scheduleFlush();
+});
+
+function handleMouseButton(e, down) {
+  if (!mouseLocked()) return;
+  e.preventDefault();
+  const bit = BUTTON_MAP[e.button];
+  if (!bit) return;
+  const next = down ? (mouseButtons | bit) : (mouseButtons & ~bit);
+  if (next === mouseButtons) return; // e.g. mouseup of the click that started capture
+  flushMouse(); // land pending movement before the click
+  mouseButtons = next;
+  sendMouseButtons(mouseButtons);
+}
+
+document.addEventListener('mousedown', e => handleMouseButton(e, true));
+document.addEventListener('mouseup',   e => handleMouseButton(e, false));
+document.addEventListener('contextmenu', e => { if (mouseLocked()) e.preventDefault(); });
+document.addEventListener('auxclick',    e => { if (mouseLocked()) e.preventDefault(); });
+
+document.addEventListener('wheel', e => {
+  if (!mouseLocked()) return;
+  e.preventDefault();
+  const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 800 : 1; // lines / pages → px
+  accWheel += e.deltaY * scale;
+  scheduleFlush();
+}, { passive: false });
+
 // ─── Send text ───────────────────────────────────────────────────────────────
 
 const btnSend      = document.getElementById('btn-send');
@@ -342,12 +494,15 @@ function handleStatusLine(line) {
   else if (line === 'DISC') {
     setStatus('disc', 'Disconnected');
     setCapturing(false);
+    stopMouseCapture();
     btnCapture.disabled = true;
+    btnMouse.disabled = true;
     btnSend.disabled = true;
   } else if (line.startsWith('CONN:')) {
     const name = line.slice(5) || 'Unknown';
     setStatus('conn', 'Connected: ' + name);
     btnCapture.disabled = false;
+    btnMouse.disabled = false;
     btnSend.disabled = false;
   }
 }
@@ -397,9 +552,11 @@ async function readLoop() {
     console.error(e);
   }
   setCapturing(false);
+  stopMouseCapture();
   btnConnect.disabled = false;
   btnPair.disabled = true;
   btnCapture.disabled = true;
+  btnMouse.disabled = true;
   btnSend.disabled = true;
   setStatus('disc', 'Serial disconnected');
 }
