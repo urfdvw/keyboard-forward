@@ -57,10 +57,13 @@ Click `Connect Serial` and choose the CircuitPython's data serial port. The stat
 
 ### 4. Pair BLE
 
-1. Put the target device in Bluetooth scan / pairing mode.
-2. Click `Pair BLE`.
-3. Pair with `ForwardHID` on the target device.
-4. Wait for the web app status to change to `Connected: <device name>`.
+1. Optionally type a Bluetooth name in `BLE name` (up to 26 UTF-8 bytes; empty = `ForwardHID`).
+2. Put the target device in Bluetooth scan / pairing mode.
+3. Click `Pair BLE` (or press Enter in the name field).
+4. Pair with that name on the target device.
+5. Wait for the web app status to change to `Connected: <device name>`.
+
+Names you use are remembered in the browser and shown as chips under the field: click one to reuse it, or click its `×` to forget just that name. The device itself does not store the name; it boots as `ForwardHID` and the web app sends your name each time you click `Pair BLE`.
 
 ## Usage
 
@@ -113,7 +116,8 @@ Paste or type ASCII text into the textarea and click `Send`.
 | Keyboard does not type on target | Confirm BLE status is `Connected`, then stop and restart capture |
 | `Connect Serial` does nothing | Use Chrome or Edge and serve over `http://localhost` |
 | Only one serial port appears | Make sure `boot.py` is present in the `CIRCUITPY` root |
-| Pairing seems stale | Forget `ForwardHID` on the target device and pair again |
+| Pairing seems stale | Forget the device (`ForwardHID` or your custom name) on the target and pair again |
+| Target still shows the old name | Some targets cache the name of a bonded device; forget it on the target and pair again |
 | Typed characters are wrong | Set the target device keyboard layout to US English |
 | Mouse does not move on target | Make sure the new `code.py` is on the device, re-pair if the target cached an old descriptor, then restart mouse capture |
 | Mouse is too fast / slow | Change the `Speed` slider, or the pointer speed setting on the target |

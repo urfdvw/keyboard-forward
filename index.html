@@ -64,6 +64,55 @@
   }
   textarea:focus { outline: none; border-color: #666; }
 
+  input[type=text] {
+    background: #1a1a1a;
+    color: #e0e0e0;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 7px 8px;
+    font-size: 13px;
+    font-family: system-ui, sans-serif;
+    width: 100%;
+  }
+  input[type=text]:focus { outline: none; border-color: #666; }
+  input[type=text].invalid { border-color: #dc2626; }
+
+  .field-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: #aaa;
+  }
+  .field-label .count { color: #666; font-variant-numeric: tabular-nums; }
+  .field-label .count.over { color: #ef4444; }
+
+  #name-history { display: flex; flex-wrap: wrap; gap: 6px; }
+  #name-history:empty { display: none; }
+  .name-chip {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    border: 1px solid #444;
+    border-radius: 999px;
+    background: #2e2e2e;
+    overflow: hidden;
+  }
+  .name-chip.current { border-color: #2563eb; }
+  .name-chip button {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    font-size: 12px;
+  }
+  .name-chip .use {
+    padding: 3px 4px 3px 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .name-chip .del { padding: 3px 9px 3px 5px; color: #888; }
+  .name-chip .del:hover { background: transparent; color: #ef4444; }
+
   #status-badge {
     display: flex;
     align-items: center;
@@ -133,6 +182,12 @@
   <div class="section">
     <div class="section-title">Connection</div>
     <button id="btn-connect" class="primary">Connect Serial</button>
+    <label class="field-label" for="ble-name">
+      <span>BLE name</span>
+      <span id="ble-name-count" class="count"></span>
+    </label>
+    <input id="ble-name" type="text" placeholder="ForwardHID" autocomplete="off" spellcheck="false">
+    <div id="name-history"></div>
     <button id="btn-pair" disabled>Pair BLE</button>
     <div id="status-badge" class="idle">
       <div id="status-dot"></div>
@@ -250,8 +305,9 @@ const ASCII_MAP = (() => {
 
 // ─── Serial state ────────────────────────────────────────────────────────────
 
-let port   = null;
-let writer = null;
+let port       = null;
+let writer     = null;
+let serialOpen = false;
 
 // ─── Capture state ───────────────────────────────────────────────────────────
 
@@ -271,6 +327,7 @@ function sendReleaseAll()      { sendBytes([0x05]); }
 function sendAdvertise()       { sendBytes([0x01]); }
 function sendMouseMove(dx, dy, wheel) { sendBytes([0x02, dx & 0xFF, dy & 0xFF, wheel & 0xFF]); }
 function sendMouseButtons(btn)        { sendBytes([0x06, btn & 0x1F]); }
+function sendSetName(nameBytes)       { sendBytes([0x07, nameBytes.length, ...nameBytes]); }
 
 // ─── Capture toggle ──────────────────────────────────────────────────────────
 
@@ -507,13 +564,110 @@ function handleStatusLine(line) {
   }
 }
 
+// ─── BLE name + history ──────────────────────────────────────────────────────
+
+const btnConnect   = document.getElementById('btn-connect');
+const btnPair      = document.getElementById('btn-pair');
+const bleNameInput = document.getElementById('ble-name');
+const bleNameCount = document.getElementById('ble-name-count');
+const nameHistoryEl = document.getElementById('name-history');
+
+const DEFAULT_BLE_NAME = 'ForwardHID';
+const NAME_MAX_BYTES   = 26;   // must match NAME_MAX in firmware/code.py
+const NAME_HISTORY_MAX = 10;
+const NAME_STORE_KEY   = 'keyboard-forward.bleNames';
+const utf8 = new TextEncoder();
+
+function loadNameHistory() {
+  try {
+    const v = JSON.parse(localStorage.getItem(NAME_STORE_KEY));
+    return Array.isArray(v) ? v.filter(n => typeof n === 'string' && n) : [];
+  } catch { return []; }
+}
+
+function saveNameHistory() {
+  try { localStorage.setItem(NAME_STORE_KEY, JSON.stringify(nameHistory)); } catch {}
+}
+
+let nameHistory = loadNameHistory();
+
+function rememberName(name) {
+  nameHistory = [name, ...nameHistory.filter(n => n !== name)].slice(0, NAME_HISTORY_MAX);
+  saveNameHistory();
+  renderNameHistory();
+}
+
+function forgetName(name) {
+  nameHistory = nameHistory.filter(n => n !== name);
+  saveNameHistory();
+  renderNameHistory();
+}
+
+function renderNameHistory() {
+  const current = bleNameInput.value.trim();
+  nameHistoryEl.replaceChildren(...nameHistory.map(name => {
+    const chip = document.createElement('div');
+    chip.className = 'name-chip' + (name === current ? ' current' : '');
+
+    const use = document.createElement('button');
+    use.className = 'use';
+    use.textContent = name;
+    use.title = 'Use "' + name + '"';
+    use.addEventListener('click', () => {
+      bleNameInput.value = name;
+      updateNameUI();
+    });
+
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = '×';
+    del.title = 'Forget "' + name + '"';
+    del.setAttribute('aria-label', 'Forget ' + name);
+    del.addEventListener('click', () => forgetName(name));
+
+    chip.append(use, del);
+    return chip;
+  }));
+}
+
+function bleNameBytes() {
+  return utf8.encode(bleNameInput.value.trim() || DEFAULT_BLE_NAME);
+}
+
+function updateNameUI() {
+  const n    = utf8.encode(bleNameInput.value.trim()).length;
+  const over = n > NAME_MAX_BYTES;
+  bleNameCount.textContent = n + '/' + NAME_MAX_BYTES + ' bytes';
+  bleNameCount.classList.toggle('over', over);
+  bleNameInput.classList.toggle('invalid', over);
+  btnPair.disabled = !serialOpen || over;
+  for (const chip of nameHistoryEl.children) {
+    chip.classList.toggle('current', chip.firstChild.textContent === bleNameInput.value.trim());
+  }
+}
+
+function pairBle() {
+  const bytes = bleNameBytes();
+  if (!serialOpen || bytes.length > NAME_MAX_BYTES) return;
+  sendSetName(bytes);  // empty input → revert to the default name
+  sendAdvertise();
+  const typed = bleNameInput.value.trim();
+  if (typed) rememberName(typed);
+}
+
+bleNameInput.addEventListener('input', updateNameUI);
+bleNameInput.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !btnPair.disabled) pairBle();
+});
+
+bleNameInput.value = nameHistory[0] || '';
+renderNameHistory();
+updateNameUI();
+
 // ─── Serial connection ────────────────────────────────────────────────────────
 
-const btnConnect = document.getElementById('btn-connect');
-const btnPair    = document.getElementById('btn-pair');
-
 btnConnect.addEventListener('click', connectSerial);
-btnPair.addEventListener('click', () => sendAdvertise());
+btnPair.addEventListener('click', pairBle);
 
 async function connectSerial() {
   if (!('serial' in navigator)) {
@@ -524,8 +678,9 @@ async function connectSerial() {
     port = await navigator.serial.requestPort();
     await port.open({ baudRate: 115200 });
     writer = port.writable.getWriter();
+    serialOpen = true;
     btnConnect.disabled = true;
-    btnPair.disabled = false;
+    updateNameUI();
     setStatus('idle', 'Idle');
     readLoop();
   } catch (e) {
@@ -553,6 +708,7 @@ async function readLoop() {
   }
   setCapturing(false);
   stopMouseCapture();
+  serialOpen = false;
   btnConnect.disabled = false;
   btnPair.disabled = true;
   btnCapture.disabled = true;

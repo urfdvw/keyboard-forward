@@ -6,10 +6,13 @@ from adafruit_ble.services.standard.hid import HIDService
 from adafruit_hid.keyboard import Keyboard
 from adafruit_hid.mouse import Mouse
 
-CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1}
+# Payload size per command; -1 = length-prefixed (next byte is the payload length)
+CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1, 0x07: -1}
+DEFAULT_NAME = "ForwardHID"
+NAME_MAX = 26  # default scan response = name (2 + n) + tx_power (3) <= 31 bytes
 
 ble = BLERadio()
-ble.name = "ForwardHID"
+ble.name = DEFAULT_NAME
 hid = HIDService()
 advertisement = ProvideServicesAdvertisement(hid)
 keyboard = Keyboard(hid.devices)  # finds the correct HID device automatically
@@ -24,11 +27,18 @@ _current_buttons = 0  # tracks mouse button bitmask
 _buf = bytearray(32)
 _buf_len = 0
 _pending_cmd = None
-_pending_need = 0
+_pending_need = 0  # -1 while waiting for the length byte of a length-prefixed command
+_skip = 0  # bytes still to discard from an oversized length-prefixed payload
+
+
+def _consume(n):
+    global _buf_len
+    _buf[0 : _buf_len - n] = _buf[n:_buf_len]
+    _buf_len -= n
 
 
 def poll_serial(serial, dispatch):
-    global _buf, _buf_len, _pending_cmd, _pending_need
+    global _buf_len, _pending_cmd, _pending_need, _skip
 
     available = serial.in_waiting
     if available:
@@ -38,26 +48,46 @@ def poll_serial(serial, dispatch):
         _buf_len += n
 
     while True:
+        if _skip:
+            n = min(_skip, _buf_len)
+            _consume(n)
+            _skip -= n
+            if _skip:
+                break
+            continue
+
         if _pending_cmd is None:
             if _buf_len < 1:
                 break
             cmd = _buf[0]
-            _buf[0 : _buf_len - 1] = _buf[1 : _buf_len]
-            _buf_len -= 1
+            _consume(1)
             if cmd not in CMD_SIZES:
                 continue
             _pending_cmd = cmd
             _pending_need = CMD_SIZES[cmd]
 
+        if _pending_need < 0:
+            if _buf_len < 1:
+                break
+            n = _buf[0]
+            _consume(1)
+            if n > len(_buf):  # can never fit: drop it instead of stalling
+                print("PAYLOAD TOO LONG cmd=%02x len=%d" % (_pending_cmd, n))
+                _skip = n
+                _pending_cmd = None
+                _pending_need = 0
+                continue
+            _pending_need = n
+
         if _buf_len < _pending_need:
             break
 
-        payload = bytes(_buf[: _pending_need])
-        _buf[0 : _buf_len - _pending_need] = _buf[_pending_need : _buf_len]
-        _buf_len -= _pending_need
-        dispatch[_pending_cmd](payload)
+        payload = bytes(_buf[:_pending_need])
+        _consume(_pending_need)
+        cmd = _pending_cmd
         _pending_cmd = None
         _pending_need = 0
+        dispatch[cmd](payload)
 
 
 def send_status(msg):
@@ -155,6 +185,27 @@ def cmd_mouse_buttons(payload):
     _current_buttons = new
 
 
+def cmd_set_name(payload):
+    # payload: UTF-8 name, 1..NAME_MAX bytes. Applies to the next advertisement;
+    # if already advertising, restart so scanners see the new name.
+    try:
+        name = payload.decode("utf-8")
+    except Exception:
+        print("NAME ERR bad utf-8")
+        return
+    if not name or len(payload) > NAME_MAX:
+        print("NAME ERR length", len(payload))
+        return
+    print("SET_NAME", name)
+    try:
+        ble.name = name
+        if state == "ADV":
+            ble.stop_advertising()
+            ble.start_advertising(advertisement)
+    except Exception as e:
+        print("NAME ERR", e)
+
+
 DISPATCH = {
     0x01: lambda p: cmd_advertise(),
     0x02: cmd_mouse_move,
@@ -162,6 +213,7 @@ DISPATCH = {
     0x04: cmd_key_up,
     0x05: cmd_release_all,
     0x06: cmd_mouse_buttons,
+    0x07: cmd_set_name,
 }
 
 

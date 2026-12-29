@@ -75,12 +75,23 @@ Each packet starts with a 1-byte command code.
 | `0x04` | `KEY_UP` | 3 | `modifier(1) keycode(1)` |
 | `0x05` | `KEY_RELEASE_ALL` | 1 | none (keyboard only) |
 | `0x06` | `MOUSE_BUTTONS` | 2 | `buttons(1)` full bitmask |
+| `0x07` | `SET_NAME` | 2 + L | `length(1) name(L)` UTF-8, `1 ≤ L ≤ 26` |
 
-Current firmware command table:
+Current firmware command table (`-1` = length-prefixed: the byte after the command code is the payload length):
 
 ```python
-CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1}
+CMD_SIZES = {0x01: 0, 0x02: 3, 0x03: 2, 0x04: 2, 0x05: 0, 0x06: 1, 0x07: -1}
 ```
+
+### Set Name
+
+`SET_NAME` changes `ble.name`, which is used for the complete-name field of the scan response and the GAP Device Name.
+
+- Limit: 26 UTF-8 bytes. `BLERadio.start_advertising()` builds a default scan response with the complete name (2 + n bytes) and tx_power (3 bytes), and a legacy scan response is 31 bytes.
+- Empty, over-long or invalid UTF-8 names are ignored (logged as `NAME ERR`).
+- If the device is in `ADV`, advertising is restarted so scanners see the new name immediately. Otherwise the name takes effect on the next `ADVERTISE`.
+- The name is not stored on the device. After a reset it is `ForwardHID` again.
+- If the length byte is larger than the 32-byte receive buffer, the parser discards that many bytes instead of stalling.
 
 ### Mouse Payloads
 
@@ -134,6 +145,8 @@ The firmware also prints debug output to the console / REPL serial port, includi
 - `MOD ERR ...`
 - `MOUSE_BUTTONS state=... btn=..`
 - `MOUSE ERR ...`
+- `SET_NAME <name>` / `NAME ERR ...`
+- `PAYLOAD TOO LONG cmd=.. len=..`
 
 Mouse moves are not logged, to keep the console quiet.
 
@@ -167,6 +180,7 @@ The current UI has four functional areas:
 
 1. Connection
    - `Connect Serial`
+   - `BLE name` text field with a byte counter (`n/26 bytes`) and saved-name chips
    - `Pair BLE`
    - connection status badge
 2. Keyboard
@@ -205,6 +219,14 @@ Stopping capture calls:
 ```javascript
 sendReleaseAll();
 ```
+
+### BLE Name Flow
+
+1. The `BLE name` field is prefilled with the most recently used saved name (empty → placeholder `ForwardHID`).
+2. The counter shows the UTF-8 byte length; over 26 bytes the field turns red and `Pair BLE` is disabled.
+3. `Pair BLE` (or Enter in the field) sends `SET_NAME` with the trimmed name (or `ForwardHID` if empty), then `ADVERTISE`.
+4. A non-empty name is moved to the front of the saved list in `localStorage["keyboard-forward.bleNames"]`, capped at 10 names.
+5. Saved names are shown as chips. Clicking a chip fills the field; its `×` button removes only that name from storage.
 
 ### Mouse Capture Flow
 
@@ -256,6 +278,7 @@ These mappings assume a US QWERTY layout on the target device.
 
 - Mouse is relative only; there is no absolute positioning and no horizontal scroll.
 - Esc is reserved by the browser to exit pointer lock; with keyboard capture on it may also reach the target.
+- The BLE name is not persisted on the device, and targets that already bonded may display a cached old name.
 - Some browser or OS shortcuts may never reach the page.
 - `ASCII_MAP` is ASCII-only and skips unsupported characters.
 - Remote device name lookup uses a private `adafruit_ble` connection field and may return `Unknown`.
